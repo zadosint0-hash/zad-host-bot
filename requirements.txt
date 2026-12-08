@@ -1,0 +1,15 @@
+pyTelegramBotAPI
+psutil
+requests
+numpy
+pandas
+flask
+aiohttp
+python-dotenv
+beautifulsoup4
+lxml
+pillow
+matplotlib
+scipy
+scikit-learn
+pytest
