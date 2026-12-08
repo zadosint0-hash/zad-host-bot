@@ -7,6 +7,7 @@ import json
 import zipfile
 import subprocess
 import threading
+from http.server import HTTPServer, BaseHTTPRequestHandler
 import psutil
 from datetime import datetime
 import telebot
@@ -23,9 +24,9 @@ DATA_FILE = os.path.join(STORAGE_DIR, "users.json")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(STORAGE_DIR, exist_ok=True)
 
-if not os.path.exists(DATA_FILE):
-    with open(DATA_FILE, 'w') as f:
-        pass
+if not os.path.exists(DATA_FILE) or os.path.getsize(DATA_FILE) == 0:
+    with open(DATA_FILE, 'w', encoding="utf-8") as f:
+        json.dump({}, f)
 
 # ================= GLOBALS =================
 users = {}                 # user_id -> {"files": [list_of_filenames]}
@@ -45,22 +46,36 @@ PYTG_CALLS_PACKAGE = "git+https://github.com/pytgcalls/pytgcalls.git"
 # ================= DATA PERSISTENCE =================
 def save_data():
     temp_file = DATA_FILE + ".tmp"
-    with open(temp_file, "w") as f:
-        json.dump(users, f, indent=4)
+    with open(temp_file, "w", encoding="utf-8") as f:
+        json.dump({str(k): v for k, v in users.items()}, f, indent=4)
     os.replace(temp_file, DATA_FILE)
 
 def load_data():
     global users
     if os.path.exists(DATA_FILE):
         try:
-            with open(DATA_FILE, "r") as f:
-                raw_data = json.load(f)
-                users.clear()
+            with open(DATA_FILE, "r", encoding="utf-8") as f:
+                content = f.read().strip()
+                if not content:
+                    users = {}
+                    save_data()
+                    return
+                raw_data = json.loads(content)
+                if not isinstance(raw_data, dict):
+                    users = {}
+                    save_data()
+                    return
+                new_users = {}
                 for k, v in raw_data.items():
-                    users[int(k)] = v
+                    if isinstance(v, dict):
+                        v.setdefault("files", [])
+                        new_users[int(k)] = v
+                users.clear()
+                users.update(new_users)
         except Exception as e:
             print(f"Load Error: {e}")
             users = {}
+            save_data()
 
 load_data()
 
@@ -76,7 +91,10 @@ def user_folder(uid):
 
 def get_system_info():
     cpu_freq = psutil.cpu_freq()
-    cpu_ghz = cpu_freq.current / 1000
+    if cpu_freq and cpu_freq.current:
+        cpu_ghz = cpu_freq.current / 1000
+    else:
+        cpu_ghz = 0.0
     ram = psutil.virtual_memory()
     total_ram_gb = ram.total / (1024 ** 3)
     free_ram_gb = ram.available / (1024 ** 3)
@@ -166,22 +184,25 @@ def live_install(cmd_list, chat_id, message_id, description):
                 parse_mode="Markdown"
             )
     except Exception as e:
-        bot.edit_message_text(
-            f"❌ Exception: {str(e)}",
-            chat_id=chat_id,
-            message_id=message_id
-        )
+        try:
+            bot.edit_message_text(
+                f"❌ Exception: {str(e)}",
+                chat_id=chat_id,
+                message_id=message_id
+            )
+        except:
+            pass
 
 def install_recommended_packages(chat_id, message_id):
     for idx, pkg in enumerate(RECOMMENDED_PACKAGES, start=1):
         live_install(
-            ["pip", "install", pkg],
+            [sys.executable, "-m", "pip", "install", pkg],
             chat_id,
             message_id,
             f"{pkg} ({idx}/{len(RECOMMENDED_PACKAGES)})"
         )
     live_install(
-        ["pip", "install", "--no-deps", PYTG_CALLS_PACKAGE],
+        [sys.executable, "-m", "pip", "install", "--no-deps", PYTG_CALLS_PACKAGE],
         chat_id,
         message_id,
         "pytgcalls (GitHub)"
@@ -229,7 +250,7 @@ def start_command(message):
 @bot.message_handler(func=lambda m: True, content_types=['text'])
 def text_handler(message):
     uid = message.from_user.id
-    text = message.text
+    text = message.text or ""
     user_data = users.setdefault(uid, {"files": []})
 
     if text.startswith("🌏"):
@@ -244,7 +265,7 @@ def text_handler(message):
             "• requests\n"
             "• numpy\n"
             "• pandas==1.5.0\n"
-            "• git+https://github.com/user/repo.git\n"
+            "• git+[https://github.com/user/repo.git](https://github.com/user/repo.git)\n"
             "Or send a requirements.txt file.\n"
             "Recommended packages:\n" + ", ".join(RECOMMENDED_PACKAGES) +
             "\n\nSend ✅ to start installation or type a package name to install it manually.```",
@@ -266,7 +287,7 @@ def text_handler(message):
             msg = bot.reply_to(message, f"📥 Installing {text.strip()}...")
             thread = threading.Thread(
                 target=live_install,
-                args=(["pip", "install", text.strip()], message.chat.id, msg.message_id, text.strip()),
+                args=([sys.executable, "-m", "pip", "install", text.strip()], message.chat.id, msg.message_id, text.strip()),
                 daemon=True
             )
             thread.start()
@@ -293,13 +314,13 @@ def text_handler(message):
         )
 
     elif text.startswith("🔄"):
-        # User restart: stop all their scripts, then restart all .py files
-        # Stop all running scripts for this user
         if uid in active_scripts:
             for p in active_scripts[uid].values():
-                p.kill()
+                try:
+                    p.kill()
+                except:
+                    pass
             active_scripts[uid] = {}
-        # Now restart all .py files
         folder = user_folder(uid)
         for fname in user_data["files"]:
             if fname.endswith(".py"):
@@ -311,7 +332,10 @@ def text_handler(message):
     elif text.startswith("⏹"):
         if uid in active_scripts:
             for p in active_scripts[uid].values():
-                p.kill()
+                try:
+                    p.kill()
+                except:
+                    pass
             active_scripts[uid] = {}
         bot.reply_to(message, "⏹ Stopped all your scripts.")
 
@@ -344,13 +368,12 @@ def text_handler(message):
 def document_handler(message):
     uid = message.from_user.id
     user_data = users.setdefault(uid, {"files": []})
-    # Limit: 2 files for non-owner, unlimited for owner
     if uid != OWNER_ID and len(user_data["files"]) >= 2:
         bot.reply_to(message, "❌ You have reached the limit of 2 files. Contact the owner for more.")
         return
 
     doc = message.document
-    filename = doc.file_name
+    filename = doc.file_name or ""
     if not filename.endswith((".py", ".zip", ".txt")):
         bot.reply_to(message, "❌ Only .py, .zip, .txt allowed.")
         return
@@ -385,7 +408,7 @@ def document_handler(message):
 def callback_query(call):
     uid = call.from_user.id
     user_data = users.get(uid, {"files": []})
-    data = call.data
+    data = call.data or ""
 
     if data.startswith("file_"):
         filename = data[5:]
@@ -436,7 +459,10 @@ def callback_query(call):
         path = os.path.join(user_folder(uid), fname)
         proc = active_scripts.get(uid, {}).get(path)
         if proc:
-            proc.kill()
+            try:
+                proc.kill()
+            except:
+                pass
             active_scripts[uid].pop(path, None)
             bot.answer_callback_query(call.id, f"⏹ {fname} stopped")
         else:
@@ -455,8 +481,29 @@ def restore_all():
                     start_script(uid, path)
     print("✅ System Ready")
 
+# ================= RENDER PORT KEEPALIVE =================
+class RenderHealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def log_message(self, format, *args):
+        pass
+
+def start_web_server():
+    port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), RenderHealthHandler)
+    server.serve_forever()
+
 # ================= POLLING =================
 if __name__ == "__main__":
+    threading.Thread(target=start_web_server, daemon=True).start()
     restore_all()
     print("DRIFT HOSTING BoT IS RUNNING 🏃")
-    bot.polling(none_stop=True)
+    while True:
+        try:
+            bot.polling(none_stop=True, interval=0, timeout=30)
+        except Exception as e:
+            print(f"Polling error: {e}")
+            time.sleep(3)
